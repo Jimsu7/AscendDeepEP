@@ -1,0 +1,114 @@
+name: DeepEP Single-host NPU CI
+run-name: 'Fixture only, no NPU, PR #${{ inputs.pr_number }} (${{ inputs.ci_mode }})'
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+      ci_mode:
+        description: "default (Mesh+PCIe, Global Clos, MegaMoE) or auto (Mesh+Clos HT)"
+        type: choice
+        options: [default, auto]
+        default: default
+      requested_by:
+        description: Original requester for comment dispatch
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepep-npu-pr-${{ inputs.pr_number }}-${{ inputs.ci_mode }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Jimsu7/AscendDeepEP' && github.ref == 'refs/heads/ci/verify-npu-feedback-base-f87d187' && github.actor == 'Jimsu7'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.prepare.outputs.head_sha }}
+      base_sha: ${{ steps.prepare.outputs.base_sha }}
+      base_ref: ${{ steps.prepare.outputs.base_ref }}
+    steps:
+      - uses: actions/github-script@v8
+        id: prepare
+        env:
+          CI_PR: ${{ inputs.pr_number }}
+        with:
+          script: |
+            const {data: pr} = await github.rest.pulls.get({...context.repo, pull_number: Number(process.env.CI_PR)});
+            if (pr.user.login !== 'Jimsu7' || pr.state !== 'open' ||
+                pr.head.repo.full_name !== 'Jimsu7/AscendDeepEP' ||
+                pr.head.ref !== 'ci/verify-npu-feedback-head-f87d187' || pr.base.ref !== 'ci/verify-npu-feedback-base-f87d187' ||
+                pr.base.sha !== context.sha) throw new Error('Not the isolated test PR');
+            core.setOutput('head_sha', pr.head.sha);
+            core.setOutput('base_sha', pr.base.sha);
+            core.setOutput('base_ref', pr.base.ref);
+
+  a5:
+    name: Generate synthetic CI report without hardware
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Build a report from test fixtures
+        env:
+          CI_PR: ${{ inputs.pr_number }}
+          CI_MODE: ${{ inputs.ci_mode }}
+          CI_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          CI_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CI_TRUSTED_SHA: ${{ github.workflow_sha }}
+        run: node ci/fixture.cjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.ci_mode }}
+          path: reports/
+          retention-days: 1
+          if-no-files-found: error
+
+  finalize:
+    needs: [prepare, a5]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        id: reports
+        continue-on-error: true
+        with:
+          name: deepep-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.ci_mode }}
+          path: reports
+      - name: Validate and publish gate
+        if: always()
+        uses: actions/github-script@v8
+        env:
+          CI_HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          CI_BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          CI_TRUSTED_SHA: ${{ github.workflow_sha }}
+          CI_PR: ${{ inputs.pr_number }}
+          CI_MODE: ${{ inputs.ci_mode }}
+          CI_BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+          CI_A5_RESULT: ${{ needs.a5.result }}
+          CI_DOWNLOAD_RESULT: ${{ steps.reports.outcome }}
+        with:
+          script: |
+            await require('./ci/github.cjs').finalize({ github, context, core, env: process.env });
